@@ -41,6 +41,16 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
 	public int matrixIndex = 0;
 
 	private boolean deleted = false;
+	/**
+	 * True when either {@link #transforms} has been called since the last flush, or
+	 * an ancestor has had {@link #transforms} called and propagated the bit down.
+	 * New embeddings start dirty so their first flush populates a fresh slot in the
+	 * matrix arena (which otherwise reads as the reserved identity).
+	 *
+	 * <p>Volatile because flush is read by the render thread while transforms can be
+	 * called from worker threads owning their visual.
+	 */
+	private volatile boolean dirty = true;
 
 	public EmbeddedEnvironment(EngineImpl engine, Vec3i renderOrigin, @Nullable EmbeddedEnvironment parent) {
 		this.engine = engine;
@@ -72,6 +82,24 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
 	public void transforms(Matrix4fc pose, Matrix3fc normal) {
 		this.pose.set(pose);
 		this.normal.set(normal);
+		markDirty();
+	}
+
+	/**
+	 * Mark this embedding and every transitive descendant as dirty. Must propagate
+	 * down because {@link #composeMatrices} multiplies parent's composed matrix with
+	 * each descendant's local pose; a transform change here invalidates everyone
+	 * below but leaves ancestors alone.
+	 */
+	private void markDirty() {
+		dirty = true;
+		for (var child : children) {
+			child.markDirty();
+		}
+	}
+
+	public boolean isDirty() {
+		return dirty;
 	}
 
 	@Override
@@ -116,6 +144,8 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
 
 		ExtraMemoryOps.putMatrix4f(ptr, poseComposed);
 		ExtraMemoryOps.putMatrix3fPadded(ptr + 16 * Float.BYTES, normalComposed);
+
+		dirty = false;
 	}
 
 	void composeMatrices(Matrix4f pose, Matrix3f normal) {

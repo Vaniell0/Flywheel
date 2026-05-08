@@ -37,6 +37,12 @@ public class EnvironmentStorage {
 			return deleted;
 		});
 		for (EmbeddedEnvironment environment : environments) {
+			// Skip subtrees that haven't moved since their last flush. Static
+			// composition pays nothing here — the cost lands on whoever calls
+			// transforms, which propagates dirty down its descendants.
+			if (!environment.isDirty()) {
+				continue;
+			}
 			environment.flush(arena.indexToPointer(environment.matrixIndex));
 		}
 	}
