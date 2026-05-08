@@ -2,6 +2,7 @@ package dev.engine_room.flywheel.backend.engine.embed;
 
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.jetbrains.annotations.Nullable;
 import org.joml.Matrix3f;
@@ -40,7 +41,15 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
 
 	public int matrixIndex = 0;
 
-	private boolean deleted = false;
+	/**
+	 * Lifecycle state machine: ACTIVE (flushes and draws), FROZEN (draws against last
+	 * flush; transforms() is a no-op until unfrozen), DESTROYING (marked for collection
+	 * on the next storage flush). Held in an AtomicReference so transitions can be
+	 * compareAndSet — read-then-write on a plain volatile would let two concurrent
+	 * freeze/delete callers race to leave the embedding in the wrong state and leak
+	 * its arena slot.
+	 */
+	private final AtomicReference<LifecycleState> lifecycleState = new AtomicReference<>(LifecycleState.ACTIVE);
 	/**
 	 * True when either {@link #transforms} has been called since the last flush, or
 	 * an ancestor has had {@link #transforms} called and propagated the bit down.
@@ -51,6 +60,10 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
 	 * called from worker threads owning their visual.
 	 */
 	private volatile boolean dirty = true;
+
+	public enum LifecycleState {
+		ACTIVE, FROZEN, DESTROYING
+	}
 
 	public EmbeddedEnvironment(EngineImpl engine, Vec3i renderOrigin, @Nullable EmbeddedEnvironment parent) {
 		this.engine = engine;
@@ -80,6 +93,13 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
 
 	@Override
 	public void transforms(Matrix4fc pose, Matrix3fc normal) {
+		// Frozen embedding ignores transforms. Otherwise an active descendant
+		// composing against this.pose would drift away from the parent's
+		// last-flushed matrix — composeMatrices reads parent.pose, not
+		// parent.poseComposed — and the subtree would visually desync.
+		if (lifecycleState.get() == LifecycleState.FROZEN) {
+			return;
+		}
 		this.pose.set(pose);
 		this.normal.set(normal);
 		markDirty();
@@ -160,7 +180,15 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
 	}
 
 	public boolean isDeleted() {
-		return deleted;
+		return lifecycleState.get() == LifecycleState.DESTROYING;
+	}
+
+	public boolean isFrozen() {
+		return lifecycleState.get() == LifecycleState.FROZEN;
+	}
+
+	public LifecycleState lifecycleState() {
+		return lifecycleState.get();
 	}
 
 	@Nullable
@@ -183,9 +211,23 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
 	 */
 	@Override
 	public void delete() {
-		deleted = true;
-		if (parent != null) {
+		LifecycleState prev = lifecycleState.getAndSet(LifecycleState.DESTROYING);
+		if (prev != LifecycleState.DESTROYING && parent != null) {
 			parent.children.remove(this);
 		}
+	}
+
+	@Override
+	public void freeze() {
+		// CAS ACTIVE→FROZEN. Idempotent (no-op on FROZEN/DESTROYING).
+		// Affects only this embedding — descendants stay ACTIVE. The
+		// transforms()-no-op-while-frozen contract keeps active descendants
+		// from desyncing because they read this.pose during composeMatrices.
+		lifecycleState.compareAndSet(LifecycleState.ACTIVE, LifecycleState.FROZEN);
+	}
+
+	@Override
+	public void unfreeze() {
+		lifecycleState.compareAndSet(LifecycleState.FROZEN, LifecycleState.ACTIVE);
 	}
 }

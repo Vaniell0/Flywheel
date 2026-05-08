@@ -37,6 +37,11 @@ public class EnvironmentStorage {
 			return deleted;
 		});
 		for (EmbeddedEnvironment environment : environments) {
+			// Skip frozen embeddings: they keep drawing against their last flushed
+			// matrix without paying per-frame compose cost.
+			if (environment.isFrozen()) {
+				continue;
+			}
 			// Skip subtrees that haven't moved since their last flush. Static
 			// composition pays nothing here — the cost lands on whoever calls
 			// transforms, which propagates dirty down its descendants.
