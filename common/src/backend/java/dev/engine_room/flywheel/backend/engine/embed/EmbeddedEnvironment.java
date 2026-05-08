@@ -1,5 +1,8 @@
 package dev.engine_room.flywheel.backend.engine.embed;
 
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
 import org.jetbrains.annotations.Nullable;
 import org.joml.Matrix3f;
 import org.joml.Matrix3fc;
@@ -24,6 +27,11 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
 	@Nullable
 	private final EmbeddedEnvironment parent;
 	private final InstancerProvider instancerProvider;
+	/**
+	 * Embeddings created from this one as their parent. Concurrent set since
+	 * embeddings may be created or deleted from worker threads.
+	 */
+	private final Set<EmbeddedEnvironment> children = ConcurrentHashMap.newKeySet();
 
 	private final Matrix4f pose = new Matrix4f();
 	private final Matrix3f normal = new Matrix3f();
@@ -46,6 +54,14 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
 				return engine.instancer(EmbeddedEnvironment.this, type, model, bias);
 			}
 		};
+
+		// Publish ourselves into the parent's children set last, after every other
+		// field is initialised. Without this ordering, another thread observing the
+		// child via parent.children may see a partially-constructed instance — the
+		// JMM doesn't guarantee non-final field visibility before constructor exit.
+		if (parent != null) {
+			parent.children.add(this);
+		}
 	}
 
 	public EmbeddedEnvironment(EngineImpl engine, Vec3i renderOrigin) {
@@ -102,7 +118,7 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
 		ExtraMemoryOps.putMatrix3fPadded(ptr + 16 * Float.BYTES, normalComposed);
 	}
 
-	private void composeMatrices(Matrix4f pose, Matrix3f normal) {
+	void composeMatrices(Matrix4f pose, Matrix3f normal) {
 		if (parent != null) {
 			parent.composeMatrices(pose, normal);
 			pose.mul(this.pose);
@@ -117,11 +133,29 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
 		return deleted;
 	}
 
+	@Nullable
+	public EmbeddedEnvironment parent() {
+		return parent;
+	}
+
+	/**
+	 * Live view of this embedding's direct children.
+	 *
+	 * <p>Used by code that needs to walk a subtree (e.g. lifecycle propagation,
+	 * covering-bound recompute). Callers must tolerate concurrent modification.
+	 */
+	public Set<EmbeddedEnvironment> children() {
+		return children;
+	}
+
 	/**
 	 * Called by visuals
 	 */
 	@Override
 	public void delete() {
 		deleted = true;
+		if (parent != null) {
+			parent.children.remove(this);
+		}
 	}
 }
