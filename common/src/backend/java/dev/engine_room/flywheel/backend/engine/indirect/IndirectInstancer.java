@@ -130,9 +130,14 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
 				if (valid.compareAndSet(currentValue, newValue)) {
 					instances[index] = instance;
 					handles[index] = handle;
-					handle.state = this;
-					// Handle index is unique amongst all pages of this instancer.
-					handle.index = local2HandleIndex(index);
+					// handle.state and handle.index are written under the handle's
+					// monitor so they cannot be observed half-updated by a concurrent
+					// stealer or setDeleted call.
+					synchronized (handle) {
+						handle.state = this;
+						// Handle index is unique amongst all pages of this instancer.
+						handle.index = local2HandleIndex(index);
+					}
 
 					parent.contentsChanged.set(pageNo);
 					parent.validityChanged.set(pageNo);
@@ -237,8 +242,14 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
 				instances[writePos] = other.instances[i];
 				handles[writePos] = other.handles[i];
 
-				handles[writePos].state = this;
-				handles[writePos].index = local2HandleIndex(writePos);
+				// Update handle.state and handle.index together under the handle's
+				// monitor so a concurrent stealer / setDeleted observer cannot read
+				// a half-updated handle.
+				InstanceHandleImpl<I> moving = handles[writePos];
+				synchronized (moving) {
+					moving.state = this;
+					moving.index = local2HandleIndex(writePos);
+				}
 
 				// Clear out the other page.
 				otherValid &= ~mask;
@@ -463,34 +474,38 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
 		// Should InstanceType have an isInstance method?
 		@SuppressWarnings("unchecked") var handle = (InstanceHandleImpl<I>) instanceHandle;
 
-		// Not allowed to steal deleted instances.
-		if (handle.state instanceof InstanceHandleImpl.Deleted) {
-			return;
-		}
-		// No need to steal if the instance will recreate to us.
-		if (handle.state instanceof InstanceHandleImpl.Hidden<I> hidden && recreate.equals(hidden.recreate())) {
-			return;
-		}
-
-		// FIXME: in theory there could be a race condition here if the instance
-		//  is somehow being stolen by 2 different instancers between threads.
-		//  That seems kinda impossible so I'm fine leaving it as is for now.
-
-		// Add the instance to this instancer.
-		if (handle.state instanceof InstancePage<?> other) {
-			if (other.parent == this) {
+		// Sequentialise concurrent stealers on the same handle. Without this, two
+		// instancers stealing the same handle in parallel can each end up with a
+		// live entry — the loser of the state write still mutates its own list
+		// because the original code reads handle.state, notifies the old owner,
+		// and adds via addInner (which sets state non-atomically) without an
+		// atomic claim.
+		synchronized (handle) {
+			// Not allowed to steal deleted instances.
+			if (handle.state instanceof InstanceHandleImpl.Deleted) {
+				return;
+			}
+			// No need to steal if the instance will recreate to us.
+			if (handle.state instanceof InstanceHandleImpl.Hidden<I> hidden && recreate.equals(hidden.recreate())) {
 				return;
 			}
 
-			// Remove the instance from its old instancer.
-			// This won't have any unwanted effect when the old instancer
-			// is filtering deleted instances later, so is safe.
-			other.setDeleted(handle.index);
+			// Add the instance to this instancer.
+			if (handle.state instanceof InstancePage<?> other) {
+				if (other.parent == this) {
+					return;
+				}
 
-			// Only lock now that we'll be mutating our state.
-			addInner(instance, handle);
-		} else if (handle.state instanceof InstanceHandleImpl.Hidden<I>) {
-			handle.state = new InstanceHandleImpl.Hidden<>(recreate, instance);
+				// Remove the instance from its old instancer.
+				// This won't have any unwanted effect when the old instancer
+				// is filtering deleted instances later, so is safe.
+				other.setDeleted(handle.index);
+
+				// Only lock now that we'll be mutating our state.
+				addInner(instance, handle);
+			} else if (handle.state instanceof InstanceHandleImpl.Hidden<I>) {
+				handle.state = new InstanceHandleImpl.Hidden<>(recreate, instance);
+			}
 		}
 	}
 

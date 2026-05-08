@@ -14,21 +14,35 @@ public class InstanceHandleImpl<I extends Instance> implements InstanceHandle {
 		this.state = state;
 	}
 
+	// All state-mutating paths (setChanged/setDeleted/setVisible/stealInstance/page.add/
+	// page.takeFrom/instancer.clear) synchronize on this handle so the read of
+	// `state` and the write of the next state form an atomic transition. Without
+	// this, two writers reading the same state in parallel could each commit a
+	// different next state and leave the handle in an inconsistent place
+	// (instance listed in two pages, or state pointing to one owner while
+	// another's list still has the entry). Locking on the handle itself is the
+	// minimum scope that covers all of those paths uniformly.
 	@Override
 	public void setChanged() {
-		state = state.setChanged(index);
+		synchronized (this) {
+			state = state.setChanged(index);
+		}
 	}
 
 	@Override
 	public void setDeleted() {
-		state = state.setDeleted(index);
+		synchronized (this) {
+			state = state.setDeleted(index);
+		}
 		// invalidate ourselves
 		clear();
 	}
 
 	@Override
 	public void setVisible(boolean visible) {
-		state = state.setVisible(this, index, visible);
+		synchronized (this) {
+			state = state.setVisible(this, index, visible);
+		}
 	}
 
 	@Override

@@ -86,38 +86,41 @@ public abstract class BaseInstancer<I extends Instance> extends AbstractInstance
 		// Should InstanceType have an isInstance method?
 		@SuppressWarnings("unchecked") var handle = (InstanceHandleImpl<I>) instanceHandle;
 
-		// No need to steal if this instance is already owned by this instancer.
-		if (handle.state == this) {
-			return;
-		}
-		// Not allowed to steal deleted instances.
-		if (handle.state instanceof InstanceHandleImpl.Deleted) {
-			return;
-		}
-		// No need to steal if the instance will recreate to us.
-		if (handle.state instanceof InstanceHandleImpl.Hidden<I> hidden && recreate.equals(hidden.recreate())) {
-			return;
-		}
-
-		// FIXME: in theory there could be a race condition here if the instance
-		//  is somehow being stolen by 2 different instancers between threads.
-		//  That seems kinda impossible so I'm fine leaving it as is for now.
-
-		// Add the instance to this instancer.
-		if (handle.state instanceof BaseInstancer<I> other) {
-			// Remove the instance from its old instancer.
-			// This won't have any unwanted effect when the old instancer
-			// is filtering deleted instances later, so is safe.
-			other.notifyRemoval(handle.index);
-
-			handle.state = this;
-			// Only lock now that we'll be mutating our state.
-			synchronized (lock) {
-				handle.index = instances.size();
-				addLocked(instance, handle);
+		// Sequentialise concurrent stealers on the same handle. Without this, two
+		// instancers stealing the same handle in parallel can each end up with a
+		// live entry — the loser of the state write still mutates its own list
+		// because the original code reads handle.state, notifies the old owner,
+		// and adds to its own list without an atomic claim.
+		synchronized (handle) {
+			// No need to steal if this instance is already owned by this instancer.
+			if (handle.state == this) {
+				return;
 			}
-		} else if (handle.state instanceof InstanceHandleImpl.Hidden<I>) {
-			handle.state = new InstanceHandleImpl.Hidden<>(recreate, instance);
+			// Not allowed to steal deleted instances.
+			if (handle.state instanceof InstanceHandleImpl.Deleted) {
+				return;
+			}
+			// No need to steal if the instance will recreate to us.
+			if (handle.state instanceof InstanceHandleImpl.Hidden<I> hidden && recreate.equals(hidden.recreate())) {
+				return;
+			}
+
+			// Add the instance to this instancer.
+			if (handle.state instanceof BaseInstancer<I> other) {
+				// Remove the instance from its old instancer.
+				// This won't have any unwanted effect when the old instancer
+				// is filtering deleted instances later, so is safe.
+				other.notifyRemoval(handle.index);
+
+				handle.state = this;
+				// Only lock now that we'll be mutating our state.
+				synchronized (lock) {
+					handle.index = instances.size();
+					addLocked(instance, handle);
+				}
+			} else if (handle.state instanceof InstanceHandleImpl.Hidden<I>) {
+				handle.state = new InstanceHandleImpl.Hidden<>(recreate, instance);
+			}
 		}
 	}
 
@@ -162,9 +165,11 @@ public abstract class BaseInstancer<I extends Instance> extends AbstractInstance
 			// clearing it here would cause significant visual artifacts and instance leaks.
 			// At the same time, we need to clear handles we own to prevent
 			// instances from changing/deleting positions in this instancer that no longer exist.
-			if (handle.state == this) {
-				handle.clear();
-				handle.state = InstanceHandleImpl.Deleted.instance();
+			synchronized (handle) {
+				if (handle.state == this) {
+					handle.clear();
+					handle.state = InstanceHandleImpl.Deleted.instance();
+				}
 			}
 		}
 		instances.clear();
