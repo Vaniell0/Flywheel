@@ -76,6 +76,9 @@ open class SubprojectExtension(val project: Project) {
             mavenCentral()
             maven("https://maven.parchmentmc.org") {
                 name = "ParchmentMC"
+                content {
+                    includeGroupByRegex("org\\.parchmentmc.*")
+                }
             }
             maven("https://maven.tterrag.com/") {
                 name = "tterrag maven"

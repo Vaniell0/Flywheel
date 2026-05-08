@@ -9,7 +9,11 @@ pluginManagement {
             name = "Architectury"
         }
         maven("https://repo.spongepowered.org/repository/maven-public")
-        maven("https://maven.parchmentmc.org")
+        maven("https://maven.parchmentmc.org") {
+            content {
+                includeGroupByRegex("org\\.parchmentmc.*")
+            }
+        }
     }
 }
 

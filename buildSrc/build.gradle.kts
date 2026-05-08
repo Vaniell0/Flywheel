@@ -14,8 +14,15 @@ repositories {
     maven("https://maven.architectury.dev/") {
         name = "Architectury"
     }
+    maven("https://maven.fabricmc.net/") {
+        name = "FabricMC"
+    }
     maven("https://repo.spongepowered.org/repository/maven-public")
-    maven("https://maven.parchmentmc.org")
+    maven("https://maven.parchmentmc.org") {
+        content {
+            includeGroupByRegex("org\\.parchmentmc.*")
+        }
+    }
 }
 
 idea.module {
