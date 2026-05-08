@@ -2,6 +2,7 @@ package dev.engine_room.flywheel.backend.engine.embed;
 
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.jetbrains.annotations.Nullable;
 import org.joml.Matrix3f;
@@ -40,7 +41,15 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
 
 	public int matrixIndex = 0;
 
-	private boolean deleted = false;
+	/**
+	 * Lifecycle state machine: ACTIVE (flushes and draws), FROZEN (draws against last
+	 * flush; flush is skipped until unfrozen), DESTROYING (marked for collection on
+	 * the next storage flush). Held in an AtomicReference so transitions can be
+	 * compareAndSet — read-then-write on a plain volatile would let two concurrent
+	 * freeze/delete callers race to leave the embedding in the wrong state and leak
+	 * its arena slot.
+	 */
+	private final AtomicReference<LifecycleState> lifecycleState = new AtomicReference<>(LifecycleState.ACTIVE);
 	/**
 	 * True when either {@link #transforms} has been called since the last flush, or
 	 * an ancestor has had {@link #transforms} called and propagated the bit down.
@@ -51,6 +60,10 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
 	 * called from worker threads owning their visual.
 	 */
 	private volatile boolean dirty = true;
+
+	public enum LifecycleState {
+		ACTIVE, FROZEN, DESTROYING
+	}
 
 	public EmbeddedEnvironment(EngineImpl engine, Vec3i renderOrigin, @Nullable EmbeddedEnvironment parent) {
 		this.engine = engine;
@@ -160,7 +173,15 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
 	}
 
 	public boolean isDeleted() {
-		return deleted;
+		return lifecycleState.get() == LifecycleState.DESTROYING;
+	}
+
+	public boolean isFrozen() {
+		return lifecycleState.get() == LifecycleState.FROZEN;
+	}
+
+	public LifecycleState lifecycleState() {
+		return lifecycleState.get();
 	}
 
 	@Nullable
@@ -183,9 +204,35 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
 	 */
 	@Override
 	public void delete() {
-		deleted = true;
-		if (parent != null) {
+		// DESTROYING is terminal — overwrite anything except a previous DESTROYING.
+		// getAndSet returns the prior state; we only run cleanup once on the first
+		// caller that flipped the state.
+		LifecycleState prev = lifecycleState.getAndSet(LifecycleState.DESTROYING);
+		if (prev != LifecycleState.DESTROYING && parent != null) {
 			parent.children.remove(this);
+		}
+	}
+
+	@Override
+	public void freeze() {
+		// CAS ACTIVE→FROZEN. Idempotent (no-op on FROZEN/DESTROYING). On success,
+		// propagate down: the whole subtree freezes together so a frozen ancestor
+		// can never accept transforms() while an active descendant continues to
+		// compose against the new pose — that would visually desync them.
+		if (lifecycleState.compareAndSet(LifecycleState.ACTIVE, LifecycleState.FROZEN)) {
+			for (var child : children) {
+				child.freeze();
+			}
+		}
+	}
+
+	@Override
+	public void unfreeze() {
+		// Inverse of freeze: thaw the subtree together.
+		if (lifecycleState.compareAndSet(LifecycleState.FROZEN, LifecycleState.ACTIVE)) {
+			for (var child : children) {
+				child.unfreeze();
+			}
 		}
 	}
 }
