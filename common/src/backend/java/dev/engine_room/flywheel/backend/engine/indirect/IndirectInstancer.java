@@ -463,34 +463,46 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
 		// Should InstanceType have an isInstance method?
 		@SuppressWarnings("unchecked") var handle = (InstanceHandleImpl<I>) instanceHandle;
 
-		// Not allowed to steal deleted instances.
-		if (handle.state instanceof InstanceHandleImpl.Deleted) {
-			return;
-		}
-		// No need to steal if the instance will recreate to us.
-		if (handle.state instanceof InstanceHandleImpl.Hidden<I> hidden && recreate.equals(hidden.recreate())) {
-			return;
-		}
+		// Two-phase CAS via Stealing sentinel. After CAS to Stealing we own the
+		// move; addInner internally writes the final page state at the end.
+		while (true) {
+			var current = handle.state;
 
-		// FIXME: in theory there could be a race condition here if the instance
-		//  is somehow being stolen by 2 different instancers between threads.
-		//  That seems kinda impossible so I'm fine leaving it as is for now.
+			if (current instanceof InstanceHandleImpl.Deleted) {
+				return;
+			}
+			if (current instanceof InstanceHandleImpl.Hidden<I> hidden && recreate.equals(hidden.recreate())) {
+				return;
+			}
+			if (current instanceof InstancePage<?> page && page.parent == this) {
+				return;
+			}
+			if (current instanceof InstanceHandleImpl.Stealing) {
+				Thread.yield();
+				continue;
+			}
 
-		// Add the instance to this instancer.
-		if (handle.state instanceof InstancePage<?> other) {
-			if (other.parent == this) {
+			if (current instanceof InstancePage<?> other) {
+				if (!handle.compareAndSetState(current, InstanceHandleImpl.Stealing.instance())) {
+					continue;
+				}
+
+				other.setDeleted(handle.index);
+				// addInner internally invokes InstancePage.add which writes
+				// handle.state = (the new page). That replaces our Stealing sentinel.
+				addInner(instance, handle);
 				return;
 			}
 
-			// Remove the instance from its old instancer.
-			// This won't have any unwanted effect when the old instancer
-			// is filtering deleted instances later, so is safe.
-			other.setDeleted(handle.index);
+			if (current instanceof InstanceHandleImpl.Hidden<I>) {
+				var next = new InstanceHandleImpl.Hidden<>(recreate, instance);
+				if (!handle.compareAndSetState(current, next)) {
+					continue;
+				}
+				return;
+			}
 
-			// Only lock now that we'll be mutating our state.
-			addInner(instance, handle);
-		} else if (handle.state instanceof InstanceHandleImpl.Hidden<I>) {
-			handle.state = new InstanceHandleImpl.Hidden<>(recreate, instance);
+			return;
 		}
 	}
 

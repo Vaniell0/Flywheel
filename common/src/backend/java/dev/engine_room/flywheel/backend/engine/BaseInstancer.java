@@ -86,38 +86,59 @@ public abstract class BaseInstancer<I extends Instance> extends AbstractInstance
 		// Should InstanceType have an isInstance method?
 		@SuppressWarnings("unchecked") var handle = (InstanceHandleImpl<I>) instanceHandle;
 
-		// No need to steal if this instance is already owned by this instancer.
-		if (handle.state == this) {
-			return;
-		}
-		// Not allowed to steal deleted instances.
-		if (handle.state instanceof InstanceHandleImpl.Deleted) {
-			return;
-		}
-		// No need to steal if the instance will recreate to us.
-		if (handle.state instanceof InstanceHandleImpl.Hidden<I> hidden && recreate.equals(hidden.recreate())) {
-			return;
-		}
+		// Two-phase CAS: first claim the handle by transitioning to a Stealing sentinel,
+		// then perform the move and replace the sentinel with the final owner. Other
+		// writers (clear, setDeleted, another stealer) bail or retry while the
+		// sentinel is in place, which gives us an exclusive window to mutate handle.index
+		// and the new instancer's list without any monitor.
+		while (true) {
+			var current = handle.state;
 
-		// FIXME: in theory there could be a race condition here if the instance
-		//  is somehow being stolen by 2 different instancers between threads.
-		//  That seems kinda impossible so I'm fine leaving it as is for now.
-
-		// Add the instance to this instancer.
-		if (handle.state instanceof BaseInstancer<I> other) {
-			// Remove the instance from its old instancer.
-			// This won't have any unwanted effect when the old instancer
-			// is filtering deleted instances later, so is safe.
-			other.notifyRemoval(handle.index);
-
-			handle.state = this;
-			// Only lock now that we'll be mutating our state.
-			synchronized (lock) {
-				handle.index = instances.size();
-				addLocked(instance, handle);
+			if (current == this) {
+				return;
 			}
-		} else if (handle.state instanceof InstanceHandleImpl.Hidden<I>) {
-			handle.state = new InstanceHandleImpl.Hidden<>(recreate, instance);
+			if (current instanceof InstanceHandleImpl.Deleted) {
+				return;
+			}
+			if (current instanceof InstanceHandleImpl.Hidden<I> hidden && recreate.equals(hidden.recreate())) {
+				return;
+			}
+			if (current instanceof InstanceHandleImpl.Stealing) {
+				// Another mover holds the claim. Yield and retry from the fresh state.
+				Thread.yield();
+				continue;
+			}
+
+			if (current instanceof BaseInstancer<I> other) {
+				if (!handle.compareAndSetState(current, InstanceHandleImpl.Stealing.instance())) {
+					continue;
+				}
+
+				// We hold the sentinel — exclusive ownership of the move.
+				int oldIndex = handle.index;
+				other.notifyRemoval(oldIndex);
+
+				synchronized (lock) {
+					handle.index = instances.size();
+					addLocked(instance, handle);
+				}
+
+				// Replace sentinel with the final owner. Always succeeds because no
+				// other writer can transition out of Stealing.
+				handle.compareAndSetState(InstanceHandleImpl.Stealing.instance(), this);
+				return;
+			}
+
+			if (current instanceof InstanceHandleImpl.Hidden<I>) {
+				var next = new InstanceHandleImpl.Hidden<>(recreate, instance);
+				if (!handle.compareAndSetState(current, next)) {
+					continue;
+				}
+				return;
+			}
+
+			// Unknown state class — leave the handle alone rather than corrupt it.
+			return;
 		}
 	}
 
@@ -157,14 +178,12 @@ public abstract class BaseInstancer<I extends Instance> extends AbstractInstance
 	 */
 	public void clear() {
 		for (InstanceHandleImpl<I> handle : handles) {
-			// Only clear instances that belong to this instancer.
-			// If one of these handles was stolen by another instancer,
-			// clearing it here would cause significant visual artifacts and instance leaks.
-			// At the same time, we need to clear handles we own to prevent
-			// instances from changing/deleting positions in this instancer that no longer exist.
-			if (handle.state == this) {
+			// Only clear handles that still belong to this instancer at the moment of
+			// the CAS. If a stealer just moved them out, leave them alone — the new
+			// owner is responsible. The CAS this→Deleted prevents racing with a
+			// concurrent stealer reading state==this and writing state=stealer.
+			if (handle.compareAndSetState(this, InstanceHandleImpl.Deleted.instance())) {
 				handle.clear();
-				handle.state = InstanceHandleImpl.Deleted.instance();
 			}
 		}
 		instances.clear();
